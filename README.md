@@ -6,9 +6,8 @@
 
 ---
 
-<p align="center">
-  <img src="docs/images/product.png" alt="4G 智能电源开关产品形态" width="300">
-</p>
+![4G 智能电源开关产品形态](docs/images/product.png)
+
 <p align="center"><i>产品形态：220V 单相 4G 远程控制电源开关（插座式）</i></p>
 
 ---
@@ -192,9 +191,8 @@ flowchart LR
 | `response` | 上行 | `get` / `control` / `setTimers` 的应答，带 `code` + `message` |
 | `request` | 上行 | 设备上线后主动向平台拉取配置 |
 
-<p align="center">
-  <img src="docs/images/mqtt-sequence.png" alt="MQTT 交互时序图" width="760">
-</p>
+![MQTT 交互时序图](docs/images/mqtt-sequence.png)
+
 <p align="center"><i>MQTT 协议交互时序：上线、控制、定时、事件与上报</i></p>
 
 ### 4.3 报文示例
@@ -355,9 +353,8 @@ V = (VP / V) × Kv          I = (CP / C) × Ki          P = (PP / P) × Kv × Ki
 | 计量接线 | 模块 P1 → EVB `5V / GND / RXD2` | 对应模组 17 脚；UART1 功能号 1 |
 | 调试串口 | USB CDC（ACM0）+ AT 口 + 下载口 | 日志输出到 ACM0，烧录走 QDLoader |
 
-<p align="center">
-  <img src="docs/images/hardware-wiring.png" alt="硬件接线与通信链路" width="760">
-</p>
+![硬件接线与通信链路](docs/images/hardware-wiring.png)
+
 <p align="center"><i>硬件接线与通信链路：UART1（P17 RX / P18 TX，func 1）连接 HLW8032，模组只发不收</i></p>
 
 **引脚复用权威表**（来自 SDK `uart_demos/uart_demo.h`）：
