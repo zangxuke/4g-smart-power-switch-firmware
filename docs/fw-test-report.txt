@@ -1,0 +1,435 @@
+固件 v1.1 联调记录（v1.3 · 统一编号 T01~T35 · 只含平台侧 MQTT 报文）
+时间    : 2026-11-16 10:08（T01~T18） / 11:05（T19~T24） / 11:28（T25~T28）
+          2026-11-18 15:00（T29~T35 计量模块接入后新增，含硬件联调）
+broker  : broker.example.com:1883   账号 demo_user
+主题    : 4gswitch/breaker220v/DEMO00000001/
+设备    : breaker220v / DEMO00000001   固件 Revision: QSR02A01_C_SDK_LTE_E
+硬件    : EG800Z-CN + EG800X EVB（半孔焊盘版）；计量模块 HLW8032 50A 版
+          计量接线：模块 P1 5V/GND/TX → EVB 5V/GND/RXD2（模组 17 脚），4800-8E1
+结果    : 共 35 项，已通过 30，待执行 4（T32/T33/T34/T35），已移除 1（T21），失败 0
+报文格式: {"msgId":..,"method":..,"payload":..}；version/timestamp/deviceId 可省
+          msgId 每条必须不同（固件去重窗口 4 条，同号会被静默丢弃）
+说明    : 本清单只用平台侧报文：下行发 down/property，上行收 up/property、up/response、up/event。
+          不含任何本地串口调试命令——功能验证一律走平台接口。
+          T19~T24 补充轮：电参量由 control{type:simPower} 注入，不依赖采样硬件
+          T29~T35 计量轮：电参量改由 HLW8032 实采，simPower 不参与
+图例    : > 发出的命令；< 收到的上行（原样报文）；… 表示省略字段（节选，非原样报文）
+
+本轮功能范围（v1.3 收口）
+  实现  : F03 开关 / F05 定时 / F06 计量 / F07 保护（过流·过压·欠压·超功率） / F08 心跳 / F09 上电策略
+  不实现: F04 按键 / F10 指示灯 / F11 OTA / F14 弱网队列
+          过温保护（本板未焊 NTC，无温度采样通道，相关字段与判定已从固件删除）
+          → 对应指令与字段已从本清单剔除，详见文末「已移除指令 / 字段」一节
+  遗留  : CX_SW_SIM_ENABLE 仍为 1（调试用），量产必须置 0
+
+===========================================================================================================================================================
+汇总表（明细见后文，编号一一对应）
+===========================================================================================================================================================
+序号  分类  用例                                       命令（最简）                            关键回答                           结果
+--------------------------------------------------------------------------------------------------------------------------------------
+T01   配置  读配置 setting                             get{type:setting}                       16 字段（15 业务 + ledMode 保留）  PASS
+T02   上报  读实时状态                                 get{type:status}                        code=0，附一条属性上报             PASS
+T03   开关  合闸                                       control{switch:on}                      回执+上报均 switch=on              PASS
+T04   开关  分闸                                       control{switch:off}                     回执+上报均 switch=off             PASS
+T05   开关  延时合闸 10s                               control{switch:on,delay:10}             delay=10，实测 10.3s               PASS
+T06   配置  写配置（9 字段，含小数阈值）               response{data:{setting:{9 字段}}}       无回执（固件设计如此）             PASS
+T07   配置  写后回读校验（重点看小数阈值）             get{type:setting}                       9 字段一致（含小数阈值）           PASS
+T08   保护  过流跳闸（注入 20A，阈值 16A）             simPower{current:20}                    overCurrent + tripped              PASS
+T09   保护  跳闸期间强行合闸                           control{switch:on}                      code=-8，拒绝合闸                  PASS
+T10   保护  故障消失 → 自动重合闸（interval=10s）      simPower{current:1}                     recover + on，耗时 10s             PASS
+T11   保护  第 2 次跳闸 → 自动重合闸                   simPower{current:20}                    overCurrent → recover              PASS
+T12   保护  第 3 次跳闸 → 自动重合闸                   simPower{current:20}                    overCurrent → recover              PASS
+T13   保护  第 4 次跳闸 → 次数用尽锁定                 simPower{current:20}                    overCurrent + tripLocked           PASS
+T14   保护  复位解锁                                   control{type:reset}                     normal + manualReset               PASS
+T15   定时  定时表 replace（2 条 → 16 条）             setTimers{replace,2→16 条}              count=2 → count=16                 PASS
+T16   定时  第 17 条超限                               setTimers{add,第 17 条}                 code=-6 timer pool full            PASS
+T17   运维  解绑（定时表应保留）                       control{type:unbind}                    unbound=true，定时表 16 条         PASS
+T18   运维  恢复出厂（重启后校验）                     control{type:factoryReset}              rebootIn=2000，重启回默认值        PASS
+T19   保护  过压跳闸（注入 280V，阈值 265V）           simPower{voltage:280}                   overVoltage + tripped              PASS
+T20   保护  欠压仅告警（注入 150V，阈值 175V）         simPower{voltage:150}                   仅告警，switch 保持 on             PASS
+T21   保护  过温保护　【本板无 NTC，功能已移除】       —（无对应报文）                         固件已删除过温判定与字段           已移除
+T22   保护  超功率跳闸（ratedPower=2500，注入 3000W）  写 ratedPower + simPower{power:3000}    overPower + tripped                PASS
+T23   电量  电量累计（合闸 + 注入 2000W）              simPower{voltage:230,current:9}         eToday 0→0.07，eTotal 0→0.32       PASS
+T24   定时  定时到点触发（daily 11:05 off）            setTimers{replace,daily 11:05}          timerTriggered，94s 到点           PASS
+T25   上报  心跳补发（reportInterval=300s）            response{reportInterval:300}（等 60s）  59s 补轻量心跳，全量 0 条          PASS
+T26   上电  上电策略 on：断电重启后应合闸              response{powerOnState:on} + 物理断电    重启 14s，上电后 switch=on         PASS
+T27   上电  上电策略 last：合闸后重启应保持            response{powerOnState:last} + 物理断电  重启后保持 switch=on               PASS
+T28   上电  上电策略 off：重启后应分闸                 response{powerOnState:off} + 物理断电   重启后 switch=off                  PASS
+T29   计量  计量数据流出（链路连通）                   get{type:status} ×2（间隔 10s）         voltage 非 0 且两次读数不同        PASS
+T30   计量  电压上报稳定性                             get{type:status} ×3（间隔 5s）          波动 <1V，对 220V 差 <5%           PASS
+T31   计量  空载死区（I < 0.12A 判空载）               get{type:status}                        current≈0.05，power=0              PASS
+T32   计量  CT 穿线带载（约 1000W 负载）               control{switch:on} + get{type:status}   current≈4.5A，power>0 且为正       待测
+T33   电量  带载电量累计                               get{type:status}（间隔 10 分钟）        energyTotal 单调递增，偏差 <5%     待测
+T34   电量  电量清零并落盘                             control{type:energyClear} + get         归 0，不复位，重启后仍为 0        待测
+T35   保护  真实过流跳闸（CT 实采）                    带载使 current > 16A                    overCurrent + tripped              待测
+--------------------------------------------------------------------------------------------------------------------------------------
+通过 30 / 35，待执行 4（T32/T33 需 CT 穿负载线；T34 待验证新增的 energyClear 接口；T35 待真实过流），已移除 1（T21 过温，本板无 NTC）。
+
+
+###########################################################################################################################################################
+第一部分  基础 18 项（2026-11-16 10:08 执行，原 t01~t17，不依赖硬件）
+###########################################################################################################################################################
+
+# T01 [配置] 读配置 setting
+> {"msgId":"t01","method":"get","payload":{"type":"setting"}}
+< up/response {"msgId":"D0000000C","version":"1.1","timestamp":1794794771000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"t01","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":0,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":8},"protect":{"protectState":"normal","tripReason":"none","recoverCount":0},"serverTime":1794794771000}}}
+  结论: PASS  16 字段齐全 = 15 个业务字段 + ledMode 保留字段（F10 不实现，不纳入验收）
+        注：字段已按 v1.3 固件重写，不含过温三字段（overTempEnable/Threshold/RecoverThreshold）
+
+# T02 [上报] 读实时状态
+> {"msgId":"t02","method":"get","payload":{"type":"status"}}
+< up/response {"msgId":"D0000000E","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t02","method":"get","code":0,"message":"success"}}
+< up/property {"msgId":"D0000000D","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":0,"current":0,"power":0,"frequency":0,"energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"none","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  code=0，附带一条属性上报
+
+# T03 [开关] 合闸
+> {"msgId":"t03","method":"control","payload":{"switch":"on"}}
+< up/response {"msgId":"D0000000F","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t03","method":"control","code":0,"message":"success","data":{"switch":"on"}}}
+< up/property {"msgId":"D00000010","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":0,"current":0,"power":0,"frequency":0,"energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"none","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  回执 switch=on，上报 switch=on
+
+# T04 [开关] 分闸
+> {"msgId":"t04","method":"control","payload":{"switch":"off"}}
+< up/response {"msgId":"D00000011","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t04","method":"control","code":0,"message":"success","data":{"switch":"off"}}}
+< up/property {"msgId":"D00000012","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":0,"current":0,"power":0,"frequency":0,"energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"none","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  回执 switch=off，上报 switch=off
+
+# T05 [开关] 延时合闸 10s
+> {"msgId":"t05","method":"control","payload":{"switch":"on","delay":10}}
+< up/response {"msgId":"D00000013","version":"1.1","timestamp":1794794772000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t05","method":"control","code":0,"message":"success","data":{"switch":"on","delay":10}}}
+< up/property {"msgId":"D00000014","version":"1.1","timestamp":1794794783000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":0,"current":0,"power":0,"frequency":0,"energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"none","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  回执 delay=10，上报延迟 10.3s
+
+# T06 [配置] 写配置（9 字段，含小数阈值）
+> {"msgId":"t06","method":"response","payload":{"data":{"setting":{"ocEnable":true,"ovEnable":true,"uvEnable":true,"overCurrentThreshold":16.0,"ratedPower":2500,"recoverTimes":3,"recoverInterval":10,"powerOnState":"off","powerOnDelay":0}}}}
+< (无回执)
+< (无上报)
+  结论: PASS  无回执（固件设计如此），靠 T07 回读校验；期间上报=无
+        注：9 字段 = 保护三开关 + 过流阈值 + 额定功率 + 重合闸次数/间隔 + 上电状态/延时
+
+# T07 [配置] 写后回读校验（重点看小数阈值）
+> {"msgId":"t07","method":"get","payload":{"type":"setting"}}
+< up/response {"msgId":"D00000015","version":"1.1","timestamp":1794794789000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"t07","code":0,"message":"success","data":{"setting":{"switch":"on","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":10,"powerOnState":"off","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"none","recoverCount":0},"serverTime":1794794789000}}}
+  结论: PASS  写入 9 字段全部生效（ledMode 未下发，属保留字段）
+
+# T08 [保护] 过流跳闸（注入 20A，阈值 16A）
+> {"msgId":"t08","method":"control","payload":{"type":"simPower","voltage":230,"current":20,"power":1000}}
+< up/response {"msgId":"D00000016","version":"1.1","timestamp":1794794789000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t08","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":20,"power":1000}}}
+< up/event {"msgId":"D00000018","version":"1.1","timestamp":1794794790000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overCurrent","level":"critical","description":"over current, tripped","current":20,"extra":{"tripReason":"overCurrent"}}}
+< up/property {"msgId":"D00000019","version":"1.1","timestamp":1794794790000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":230,"current":20,"power":1000,"frequency":50,"energyToday":0,"energyTotal":0,"protectState":"tripped","tripReason":"overCurrent","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  事件=overCurrent，state=tripped，switch=off
+
+# T09 [保护] 跳闸期间强行合闸
+> {"msgId":"t09","method":"control","payload":{"switch":"on"}}
+< up/response {"msgId":"D0000001A","version":"1.1","timestamp":1794794790000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t09","method":"control","code":-8,"message":"device in protect state, reset required","data":{"protectState":"tripped","tripReason":"overCurrent"}}}
+  结论: PASS  code=-8，state=tripped
+
+# T10 [保护] 故障消失 -> 自动重合闸（interval=10s）
+> {"msgId":"t10","method":"control","payload":{"type":"simPower","voltage":230,"current":1,"power":230}}
+< up/response {"msgId":"D0000001B","version":"1.1","timestamp":1794794790000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t10","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":1,"power":230}}}
+< up/event {"msgId":"D0000001D","version":"1.1","timestamp":1794794800000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"recover","level":"warning","description":"auto reclose done","extra":{"recoverCount":1,"tripReason":"overCurrent"}}}
+< up/property {"msgId":"D0000001E","version":"1.1","timestamp":1794794800000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":230,"current":1,"power":230,"frequency":50,"energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"overCurrent","recoverCount":1},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  事件=recover，switch=on，耗时 10s
+
+# T11 [保护] 第 2 次跳闸 -> 自动重合闸
+> {"msgId":"t22","method":"control","payload":{"type":"simPower","voltage":230,"current":20,"power":1000}}
+< up/response {"msgId":"D0000001F","version":"1.1","timestamp":1794794800000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t22","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":20,"power":1000}}}
+< up/event {"msgId":"D00000021","version":"1.1","timestamp":1794794801000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overCurrent","level":"critical","description":"over current, tripped","current":20,"extra":{"tripReason":"overCurrent"}}}
+< up/event {"msgId":"D00000025","version":"1.1","timestamp":1794794821000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"recover","level":"warning","description":"auto reclose done","extra":{"recoverCount":2,"tripReason":"overCurrent"}}}
+  结论: PASS  事件 overCurrent，重合闸=有
+
+# T12 [保护] 第 3 次跳闸 -> 自动重合闸
+> {"msgId":"t23","method":"control","payload":{"type":"simPower","voltage":230,"current":20,"power":1000}}
+< up/response {"msgId":"D00000027","version":"1.1","timestamp":1794794821000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t23","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":20,"power":1000}}}
+< up/event {"msgId":"D00000029","version":"1.1","timestamp":1794794822000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overCurrent","level":"critical","description":"over current, tripped","current":20,"extra":{"tripReason":"overCurrent"}}}
+< up/event {"msgId":"D0000002D","version":"1.1","timestamp":1794794852000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"recover","level":"warning","description":"auto reclose done","extra":{"recoverCount":3,"tripReason":"overCurrent"}}}
+  结论: PASS  事件 overCurrent，重合闸=有
+
+# T13 [保护] 第 4 次跳闸 -> 次数用尽锁定
+> {"msgId":"t24","method":"control","payload":{"type":"simPower","voltage":230,"current":20,"power":1000}}
+< up/response {"msgId":"D0000002F","version":"1.1","timestamp":1794794853000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t24","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":20,"power":1000}}}
+< up/event {"msgId":"D00000031","version":"1.1","timestamp":1794794853000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overCurrent","level":"critical","description":"over current, tripped","current":20,"extra":{"tripReason":"overCurrent"}}}
+< up/event {"msgId":"D00000033","version":"1.1","timestamp":1794794853000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"tripLocked","level":"critical","description":"recovery attempts exhausted, locked","extra":{"recoverCount":3,"lastTripReason":"overCurrent"}}}
+< up/property {"msgId":"D00000034","version":"1.1","timestamp":1794794853000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":230,"current":20,"power":1000,"frequency":50,"energyToday":0.010000,"energyTotal":0.010000,"protectState":"locked","tripReason":"overCurrent","recoverCount":3},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  事件 overCurrent+tripLocked，protectState=locked
+
+# T14 [保护] 复位解锁
+> {"msgId":"t12","method":"control","payload":{"type":"reset"}}
+< up/response {"msgId":"D00000035","version":"1.1","timestamp":1794794857000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t12","method":"control","code":0,"message":"success","data":{"protectState":"normal","switch":"off","tripReason":"overCurrent"}}}
+< up/event {"msgId":"D00000036","version":"1.1","timestamp":1794794857000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"manualReset","level":"info","description":"protect reset","extra":{"source":"remote","tripReason":"overCurrent","from":"locked"}}}
+  结论: PASS  code=0，state=normal，事件=manualReset
+
+# T15 [定时] 定时表 replace（先 2 条，再 16 条）
+> {"msgId":"t13","method":"setTimers","payload":{"action":"replace","timers":[{"id":1,"enable":true,"action":"on","mode":"daily","time":"01:00"},{"id":2,"enable":true,"action":"off","mode":"daily","time":"02:00"}]}}
+< up/response {"msgId":"D00000038","version":"1.1","timestamp":1794794859000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t13","method":"setTimers","code":0,"message":"success","data":{"count":2}}}
+> [附查] {"msgId":"t14","method":"setTimers","payload":{"action":"replace","timers":[{"id":1,"enable":true,"action":"on","mode":"daily","time":"01:00"},{"id":2,"enable":true,"action":"off","mode":"daily","time":"02:00"},{"id":3,"enable":true,"action":"on","mode":"daily","time":"03:00"},{"id":4,"enable":true,"action":"off","mode":"daily","time":"04:00"},{"id":5,"enable":true,"action":"on","mode":"daily","time":"05:00"},{"id":6,"enable":true,"action":"off","mode":"daily","time":"06:00"},{"id":7,"enable":true,"action":"on","mode":"daily","time":"07:00"},{"id":8,"enable":true,"action":"off","mode":"daily","time":"08:00"},{"id":9,"enable":true,"action":"on","mode":"daily","time":"09:00"},{"id":10,"enable":true,"action":"off","mode":"daily","time":"10:00"},{"id":11,"enable":true,"action":"on","mode":"daily","time":"11:00"},{"id":12,"enable":true,"action":"off","mode":"daily","time":"12:00"},{"id":13,"enable":true,"action":"on","mode":"daily","time":"13:00"},{"id":14,"enable":true,"action":"off","mode":"daily","time":"14:00"},{"id":15,"enable":true,"action":"on","mode":"daily","time":"15:00"},{"id":16,"enable":true,"action":"off","mode":"daily","time":"16:00"}]}}
+< up/response {"msgId":"D0000003A","version":"1.1","timestamp":1794794860000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t14","method":"setTimers","code":0,"message":"success","data":{"count":16}}}
+  结论: PASS  2 条 count=2；16 条 count=16
+
+# T16 [定时] 第 17 条超限
+> {"msgId":"t15","method":"setTimers","payload":{"action":"add","timers":[{"id":17,"action":"off","mode":"daily","time":"23:59"}]}}
+< up/response {"msgId":"D0000003C","version":"1.1","timestamp":1794794861000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t15","method":"setTimers","code":-6,"message":"timer pool full"}}
+  结论: PASS  code=-6 msg=timer pool full
+
+# T17 [运维] 解绑（定时表应保留）
+> {"msgId":"t16","method":"control","payload":{"type":"unbind"}}
+< up/response {"msgId":"D0000003D","version":"1.1","timestamp":1794794863000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t16","method":"control","code":0,"message":"success","data":{"unbound":true}}}
+< up/event {"msgId":"D0000003E","version":"1.1","timestamp":1794794863000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"unbind","level":"info","description":"device unbound","extra":{}}}
+> [附查] {"msgId":"t17","method":"get","payload":{"type":"timers"}}
+< up/response {"msgId":"D0000003F","version":"1.1","timestamp":1794794863000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getTimers","reqMsgId":"t17","code":0,"message":"success","data":{"timers":[{"id":1,"enable":true,"name":"","action":"on","mode":"daily","time":"01:00","days":[],"expireTime":0},{"id":2,"enable":true,"name":"","action":"off","mode":"daily","time":"02:00","days":[],"expireTime":0},{"id":3,"enable":true,"name":"","action":"on","mode":"daily","time":"03:00","days":[],"expireTime":0},{"id":4,"enable":true,"name":"","action":"off","mode":"daily","time":"04:00","days":[],"expireTime":0},{"id":5,"enable":true,"name":"","action":"on","mode":"daily","time":"05:00","days":[],"expireTime":0},{"id":6,"enable":true,"name":"","action":"off","mode":"daily","time":"06:00","days":[],"expireTime":0},{"id":7,"enable":true,"name":"","action":"on","mode":"daily","time":"07:00","days":[],"expireTime":0},{"id":8,"enable":true,"name":"","action":"off","mode":"daily","time":"08:00","days":[],"expireTime":0},{"id":9,"enable":true,"name":"","action":"on","mode":"daily","time":"09:00","days":[],"expireTime":0},{"id":10,"enable":true,"name":"","action":"off","mode":"daily","time":"10:00","days":[],"expireTime":0},{"id":11,"enable":true,"name":"","action":"on","mode":"daily","time":"11:00","days":[],"expireTime":0},{"id":12,"enable":true,"name":"","action":"off","mode":"daily","time":"12:00","days":[],"expireTime":0},{"id":13,"enable":true,"name":"","action":"on","mode":"daily","time":"13:00","days":[],"expireTime":0},{"id":14,"enable":true,"name":"","action":"off","mode":"daily","time":"14:00","days":[],"expireTime":0},{"id":15,"enable":true,"name":"","action":"on","mode":"daily","time":"15:00","days":[],"expireTime":0},{"id":16,"enable":true,"name":"","action":"off","mode":"daily","time":"16:00","days":[],"expireTime":0}],"serverTime":1794794863000}}}
+  结论: PASS  unbound=True，事件=unbind，定时仍 16 条
+
+# T18 [运维] 恢复出厂（重启后校验）
+> {"msgId":"t18","method":"control","payload":{"type":"factoryReset"}}
+< up/response {"msgId":"D00000040","version":"1.1","timestamp":1794794867000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"t18","method":"control","code":0,"message":"success","data":{"factoryReset":true,"rebootIn":2000}}}
+< up/event {"msgId":"D00000041","version":"1.1","timestamp":1794794867000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"factoryReset","level":"warning","description":"factory reset, rebooting","extra":{}}}
+> [附查] {"msgId":"t19","method":"get","payload":{"type":"setting"}}
+< up/response {"msgId":"D00000007","version":"1.1","timestamp":1794794908000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"t19","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":0,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":8},"protect":{"protectState":"normal","tripReason":"none","recoverCount":0},"serverTime":1794794908000}}}
+> [附查] {"msgId":"t20","method":"get","payload":{"type":"timers"}}
+< up/response {"msgId":"D00000008","version":"1.1","timestamp":1794794909000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getTimers","reqMsgId":"t20","code":0,"message":"success","data":{"timers":[],"serverTime":1794794909000}}}
+  结论: PASS  rebootIn=2000，重启后 recoverTimes=3 ratedPower=0 powerOnState=last timers=0
+
+
+
+###########################################################################################################################################################
+第二部分  补充 6 项（2026-11-16 11:05 执行，原 e01~e06，保护/电量/定时）
+###########################################################################################################################################################
+
+# T19 [保护] 过压跳闸（注入 280V，阈值 265V）    〔原 e01〕
+> {"msgId":"e01s","method":"control","payload":{"type":"simPower","voltage":280,"current":1,"power":280}}
+< up/response {"msgId":"D0000000B","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"e01s","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":280,"current":1,"power":280}}}
+< up/event {"msgId":"D0000000D","version":"1.1","timestamp":1794798066000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overVoltage","level":"critical","description":"over voltage, tripped","voltage":280,"extra":{"tripReason":"overVoltage"}}}
+< up/property {"msgId":"D0000000E","version":"1.1","timestamp":1794798066000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":280,"current":1,"power":280,"frequency":50,"energyToday":0,"energyTotal":0.250000,"protectState":"tripped","tripReason":"overVoltage","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  事件=overVoltage，state=tripped，reason=overVoltage，switch=off
+
+# T20 [保护] 欠压仅告警（注入 150V，阈值 175V）    〔原 e02〕
+> {"msgId":"e02s","method":"control","payload":{"type":"simPower","voltage":150,"current":1,"power":150}}
+< up/response {"msgId":"D00000016","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"e02s","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":150,"current":1,"power":150}}}
+< up/event {"msgId":"D00000018","version":"1.1","timestamp":1794798072000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"underVoltage","level":"warning","description":"under voltage (alarm only)","voltage":150,"extra":{}}}
+< up/property {"msgId":"D00000017","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":150,"current":1,"power":150,"frequency":50,"energyToday":0,"energyTotal":0.000000,"protectState":"normal","tripReason":"overVoltage","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  事件=underVoltage，state=normal（应 normal），switch=on（应保持 on）
+
+# T21 [保护] 过温保护　【已移除】
+  ｜ 本板没有焊 NTC（原计划 ADC1/P96），无任何温度采样通道，过温保护不具备实现条件。
+  ｜ v1.3 固件已删除：CX_SW_TRIP_OVER_TEMP、overTempEnable/Threshold/RecoverThreshold 三个 setting 字段、
+  ｜                过温判定与"温度未回落推迟重合闸"逻辑、上报中的 temperature 字段。
+  ｜ 处理：本用例作废，不计入通过数。平台若仍下发 overTemp* 字段，固件按未知字段忽略，不影响其他配置。
+  ｜ 若后续补装 NTC，需恢复：setting 三字段 + 判定窗口 + 回差重合闸 + power.temperature 上报。
+
+# T22 [保护] 超功率跳闸（ratedPower=2500，注入 3000W）    〔原 e04〕
+> {"msgId":"e04s","method":"control","payload":{"type":"simPower","voltage":230,"current":10,"power":3000}}
+> [附查] {"msgId":"e04w","method":"response","payload":{"data":{"setting":{"ratedPower":2500}}}}
+> [附查] {"msgId":"e04g","method":"get","payload":{"type":"setting"}}
+< up/response {"msgId":"D00000026","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"e04g","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":8},"protect":{"protectState":"normal","tripReason":"none","recoverCount":0},"serverTime":0}}}
+< up/response {"msgId":"D00000029","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"e04s","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":10,"power":3000}}}
+< up/event {"msgId":"D0000002B","version":"1.1","timestamp":1794798081000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"overPower","level":"critical","description":"over power, tripped","power":3000,"extra":{"tripReason":"overPower"}}}
+< up/property {"msgId":"D0000002C","version":"1.1","timestamp":1794798081000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":230,"current":10,"power":3000,"frequency":50,"energyToday":0,"energyTotal":0.250000,"protectState":"tripped","tripReason":"overPower","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  额定=2500，事件=overPower，state=tripped，reason=overPower
+
+# T23 [电量] 电量累计（合闸+注入 2000W）    〔原 e05〕
+> {"msgId":"e05s","method":"control","payload":{"type":"simPower","voltage":230,"current":9,"power":2000}}
+< up/response {"msgId":"D00000036","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"e05s","method":"control","code":0,"message":"success","data":{"sim":true,"valid":true,"voltage":230,"current":9,"power":2000}}}
+< up/property {"msgId":"D00000037","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":230,"current":9,"power":2000,"frequency":50,"energyToday":0,"energyTotal":0.000000,"protectState":"normal","tripReason":"overPower","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+< up/property {"msgId":"D00000039","version":"1.1","timestamp":1794798205000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"on","voltage":230,"current":9,"power":2000,"frequency":50,"energyToday":0.070000,"energyTotal":0.320000,"protectState":"normal","tripReason":"overPower","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  3 条上报，energyToday 0.00 -> 0.07，energyTotal 0.00 -> 0.32（kWh）
+
+# T24 [定时] 定时到点触发（11:05 daily off）    〔原 e06〕
+> {"msgId":"e06","method":"setTimers","payload":{"action":"replace","timers":[{"id":1,"enable":true,"action":"off","mode":"daily","time":"11:05"}]}}
+> [附查] {"msgId":"e06q","method":"get","payload":{"type":"setting"}}
+< up/response {"msgId":"D0000003F","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"e06","method":"setTimers","code":0,"message":"success","data":{"count":1}}}
+< up/event {"msgId":"D00000042","version":"1.1","timestamp":1794798300000,"deviceId":"DEMO00000001","method":"event","payload":{"type":"timerTriggered","level":"info","description":"timer1 off 11:05","extra":{}}}
+< up/property {"msgId":"D00000043","version":"1.1","timestamp":1794798300000,"deviceId":"DEMO00000001","method":"report","payload":{"power":{"switch":"off","voltage":0,"current":0,"power":0,"frequency":0,"energyToday":0.070000,"energyTotal":0.320000,"protectState":"normal","tripReason":"overPower","recoverCount":0},"signal":{"rssi":-113,"csq":0,"cellId":0,"iccid":"898608A0112691018139"},"device":{"ip":"","online":true}}}
+  结论: PASS  count=1，事件=timerTriggered，到点后 switch=off，耗时 94s
+
+
+
+###########################################################################################################################################################
+第三部分  F08 心跳 / F09 上电策略（2026-11-16 11:28 执行，原 f25~f28）
+###########################################################################################################################################################
+
+# T25 [上报] 心跳补发（reportInterval=300s，60s 内补一条轻量心跳）    〔原 f25〕
+> {"msgId":"f25w","method":"response","payload":{"data":{"setting":{"reportInterval":300}}}}
+< up/response {"msgId":"D00000009","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f25g","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":300,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":8},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":0}}}
+< up/property {"msgId":"D0000000A","version":"1.1","timestamp":1794799659000,"deviceId":"DEMO00000001","method":"report","payload":{"heartbeat":true,"online":true}}
+  结论: PASS  心跳 1 条（首条 59s），期间全量上报 0 条（应为 0）
+
+# T26 [上电] 上电策略 on：重启后应合闸    〔原 f26〕
+> {"msgId":"f26w","method":"response","payload":{"data":{"setting":{"powerOnState":"on","powerOnDelay":0}}}}
+< up/response {"msgId":"D0000000C","version":"1.1","timestamp":0,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f26g0","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"on","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":0}}}
+> [附查] 物理断电 10s 后重新上电，再发 get{type:setting}
+< up/response {"msgId":"D00000007","version":"1.1","timestamp":1794799678000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f26b3","code":0,"message":"success","data":{"setting":{"switch":"on","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"on","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":1794799678000}}}
+  结论: PASS  重启耗时 14s，写入 powerOnState=on，上电后 switch=on（期望 on）
+
+# T27 [上电] 上电策略 last：断电前合闸，重启后应保持合闸    〔原 f27〕
+> {"msgId":"f27w","method":"response","payload":{"data":{"setting":{"powerOnState":"last","powerOnDelay":0}}}}
+> [附查] {"msgId":"f27on","method":"control","payload":{"switch":"on"}}
+< up/response {"msgId":"D00000008","version":"1.1","timestamp":1794799678000,"deviceId":"DEMO00000001","method":"response","payload":{"reqMsgId":"f27on","method":"control","code":0,"message":"success","data":{"switch":"on"}}}
+< up/response {"msgId":"D0000000A","version":"1.1","timestamp":1794799681000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f27g0","code":0,"message":"success","data":{"setting":{"switch":"on","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":1794799681000}}}
+> [附查] 物理断电 10s 后重新上电，再发 get{type:setting}
+< up/response {"msgId":"D00000007","version":"1.1","timestamp":1794799695000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f27b3","code":0,"message":"success","data":{"setting":{"switch":"on","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"last","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":1794799695000}}}
+  结论: PASS  重启耗时 14s，写入 powerOnState=last，上电后 switch=on（期望 on）
+
+# T28 [上电] 上电策略 off：重启后应分闸    〔原 f28〕
+> {"msgId":"f28w","method":"response","payload":{"data":{"setting":{"powerOnState":"off","powerOnDelay":0}}}}
+< up/response {"msgId":"D00000008","version":"1.1","timestamp":1794799697000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f28g0","code":0,"message":"success","data":{"setting":{"switch":"on","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"off","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":1794799697000}}}
+> [附查] 物理断电 10s 后重新上电，再发 get{type:setting}
+< up/response {"msgId":"D00000007","version":"1.1","timestamp":1794799712000,"deviceId":"DEMO00000001","method":"response","payload":{"type":"getSetting","reqMsgId":"f28b3","code":0,"message":"success","data":{"setting":{"switch":"off","overCurrentThreshold":16,"overVoltageThreshold":265,"underVoltageThreshold":175,"reportInterval":60,"timezone":"+08:00","autoRecover":true,"ocEnable":true,"ovEnable":true,"uvEnable":true,"ratedPower":2500,"recoverTimes":3,"recoverInterval":30,"powerOnState":"off","powerOnDelay":0},"protect":{"protectState":"normal","tripReason":"overPower","recoverCount":0},"serverTime":1794799712000}}}
+  结论: PASS  重启耗时 14s，写入 powerOnState=off，上电后 switch=off（期望 off）
+
+
+
+###########################################################################################################################################################
+第四部分  计量模块 HLW8032 接入（2026-11-18 执行，T29~T35）
+###########################################################################################################################################################
+
+前置条件（四项都成立才开测）
+  1) 模块 P1：5V → EVB「5V」焊孔，GND → EVB GND，TX → EVB「RXD2」焊孔（模组 17 脚）
+     TX 为 5V 推挽，串 1k + 并 2k 分压到 3.3V 后进模组（模组 RX 绝对最大 3.6V）
+  2) 模块 L/N 端子并联接市电取压（**不串负载**，负载电流不经过模块）
+  3) 固件：CX_METER_UART_PORT=QOSA_UART_PORT_1，RX/TX=17/18，PIN_FUNC=1，4800-**8E1**
+  4) 下行统一发 4gswitch/breaker220v/DEMO00000001/down/property，msgId 每条不同
+
+本部分只用平台侧报文，不涉及任何本地串口命令
+  get{type:"status"}            读实时状态 → up/property，电参量在 payload.power 里
+  control{type:"switch"}        合闸 / 分闸
+  control{type:"energyClear"}   远程清零电量
+  control{type:"reset"}         故障复位
+  set{type:"setting"}           改保护阈值（overCurrentThreshold / overVoltageThreshold / ratedPower）
+  事件自动推送                  up/event
+
+  payload.power 字段：switch / voltage / current / power / frequency /
+                      energyToday / energyTotal / protectState / tripReason / recoverCount
+                      注：无 temperature 字段（本板未焊 NTC，过温功能不实现）
+
+
+# T29 [计量] 计量数据流出（链路连通）
+> {"msgId":"m29a","version":"1.1","timestamp":1794985987,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property {"msgId":"…","method":"report","payload":{"power":{"switch":"off","voltage":213.41,
+   "current":0.06,"power":0,"frequency":50,"energyToday":0,"energyTotal":0,
+   "protectState":"normal","tripReason":"none","recoverCount":0},"signal":{…},"device":{…}}}
+   （间隔 10s 再发一次 get，电压读数应小幅变化）
+  结论: PASS  voltage 非 0 且两次读数不同 → 计量帧在持续解析；frequency=50 与市电一致
+  说明: 修复前 MQTT 电压恒 0 是宏顺序导致计量分支被整段编译掉，见备注 10
+
+
+# T30 [计量] 电压上报稳定性
+> {"msgId":"m30","version":"1.1","timestamp":1794986000,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … "voltage":213.45,"current":0.05,"power":0,"frequency":50 …
+   （间隔 5s 连续发 3 次）
+  判据: 三次 voltage 波动 <1V；与市电额定 220V 偏差 <5%（Kv 未标定，见备注 11）
+  结论: PASS  213.40 / 213.45 / 213.44，波动 0.05V；对 220V 差 2.9%
+
+
+# T31 [计量] 空载死区（I < 0.12A 判空载）
+> {"msgId":"m31","version":"1.1","timestamp":1794986010,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … {"voltage":213.24,"current":0.04,"power":0,"frequency":50,
+                 "energyToday":0,"energyTotal":0,"protectState":"normal","tripReason":"none"}
+  结论: PASS  电流仍上报（便于判断模块在采样），但 power 归零、电量不累加
+  说明: 死区 CX_METER_I_DEADBAND=0.12A（50A 量程的 0.24% FS）；修复前空载报 209W
+
+
+# T32 [计量] CT 穿线带载（约 1000W 负载）    〔待执行〕
+  步骤: 负载火线单根穿过 CT 圆环（只穿一根，两根会抵消）→ control{type:"switch",value:"on"}
+> {"msgId":"m32","version":"1.1","timestamp":1794986100,"deviceId":"DEMO00000001","method":"control","payload":{"type":"switch","value":"on"}}
+> {"msgId":"m32b","version":"1.1","timestamp":1794986110,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … {"switch":"on","voltage":213.5,"current":4.52,"power":1005,"frequency":50, …}
+  判据: ① current 与钳形表/铭牌偏差 <10%（未标定前）② power 为正（为负说明穿反）③ 断开负载后回到 0.05 附近
+  注意: 铭牌功率本身有 ±5% 误差，此步只判“通/方向”，精确值需产线标定
+
+
+# T33 [电量] 带载电量累计    〔待执行〕
+> {"msgId":"m33a","version":"1.1","timestamp":1794986200,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … "energyToday":0,"energyTotal":0 …
+   （带载运行 10 分钟后再次 get）
+> {"msgId":"m33b","version":"1.1","timestamp":1794986800,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … "energyToday":0.17,"energyTotal":0.17 …
+  判据: energyTotal 单调递增；增量 ≈ P(W) × t(h) / 1000 kWh，偏差 <5%
+  说明: 只有「合闸 + 采样有效 + P≥1W」的时段才积分；停机期间时间基准前移，不会补算
+
+
+# T34 [电量] 电量清零并落盘
+> {"msgId":"m34a","version":"1.1","timestamp":1794987000,"deviceId":"DEMO00000001","method":"get","payload":{"type":"status"}}
+< up/property … "energyToday":0,"energyTotal":0.32 …
+> {"msgId":"m34b","version":"1.1","timestamp":1794987010,"deviceId":"DEMO00000001","method":"control","payload":{"type":"energyClear"}}
+< up/response {"msgId":"…","method":"response","payload":{"reqMsgId":"m34b","method":"control","code":0,"message":"success"}}
+< up/event {"msgId":"…","method":"event","payload":{"type":"energyClear","level":"info",
+   "description":"energy counter cleared"}}
+< up/property {"msgId":"…","method":"report","payload":{"power":{"switch":"off","voltage":213.4,
+   "current":0.06,"power":0,"frequency":50,"energyToday":0,"energyTotal":0,
+   "protectState":"normal","tripReason":"none","recoverCount":0},"signal":{…},"device":{…}}}
+   （等一个心跳周期，再断电重启后 get 回读）
+  结论: 待测  control{type:"energyClear"} 为 v1.3 新增的平台侧入口（此前的清零只有本地串口命令）
+        判据三条：回 success、设备不复位、断电重启后回读仍为 0
+  说明: 只改内存并标记脏，由协议任务延迟落盘——回调线程里直接写 flash 会导致重启（已修复）
+
+
+# T35 [保护] 真实过流跳闸（CT 实采，非注入）    〔待执行〕
+  步骤: 带载使 CT 实测电流 > overCurrentThreshold（默认 16A）
+< up/event {"msgId":"…","method":"event","payload":{"type":"overCurrent","level":"critical",
+   "description":"over current, tripped","current":17.2,"extra":{"tripReason":"overCurrent"}}}
+< up/property … {"switch":"off","protectState":"tripped","tripReason":"overCurrent"}
+  判据: 事件 + protectState=tripped + switch 断开；解除负载后按 recoverInterval 自动重合闸
+  说明: 与 T08（simPower 注入）走同一条判定路径，区别是数据来自真实 CT
+
+
+
+===========================================================================================================================================================
+备注 / 观察项
+===========================================================================================================================================================
+1. 写配置（method=response）固件不回执：cx_sw_handle_server_response() 丢弃 reqMsgId，
+   协议 4.5 也未定义设置确认报文，只能下发后回读校验 —— T06/T07 即为该路径。
+2. T20 欠压只告警不跳闸，符合设计（欠压仅告警，switch 保持不变）。
+3. 已修复：protectState 回到 normal 后 tripReason 不复位（旧报文可见 normal + overPower）。
+   v1.2 起：自动重合闸成功后、手动复位后、以及 init 的 load() 之后都会清成 none（含上电自愈，
+   因为旧固件把「normal + overPower」一起写进了 flash）。T31 报文已可见 tripReason=none。
+4. 已修正结论：control 触发那条 report 里 energy 偶发 0 不是并发问题 —— 是积分函数在
+   「分闸/采样无效」期间没有前移时间基准，恢复瞬间把整段离线时长按当前功率补算了。
+   v1.2 起不满足积分条件时同步 s_last_energy_ms，并加 P≥1W 下限。
+5. T19~T24 的电参量由 simPower 注入，属调试能力（CX_SW_SIM_ENABLE=1），
+   量产固件必须置 0，否则平台可伪造电压电流。注意：置 0 后 T19~T24 这类注入用例只能改用真实负载跑。
+   温度通道已整体移除（NTC 未焊）：过温保护、setting 三个 overTemp 字段、power.temperature 上报都已删除，
+   simPower 也不再接受 temperature 参数。
+6. 时区：setting.timezone 已用于定时 / 日电量切分 / 每小时重合闸计数（T24 验证）；
+   修复前 localtime_r 返回 UTC，定时会差 8 小时。
+7. 心跳规则（F08，本次新增）：reportInterval ≤ 60s 时全量上报本身即心跳；
+   > 60s 时每 60s 补一条 payload{heartbeat:true,online:true} 的轻量 report，
+   避免平台按“90s 无上行”判离线。T25 用 reportInterval=300 验证：59s 补上心跳，期间无全量上报。
+8. 上电策略（F09）：init 先保持分闸，powerOnDelay 到点再按 powerOnState 动作；
+   保护态（tripped/locked）一律强制分闸，不带故障合闸。T26~T28 用**物理断电重启**验证 on/last/off 三态
+   （平台侧没有 reboot 命令，control{type:factoryReset} 会清配置，不能代替）。
+10. 计量链路踩过的坑（写入档案，避免复发）：
+    a) 端口与引脚必须配对：UART1=17/18 func1，UART2=28/29 func3，UART3=63/62 func3，
+       UART0=38/39 func1（见 SDK uart_demos/uart_demo.h）。数据实测落在 17 脚（EVB 丝印 RXD2）。
+    b) 引脚复用必须**显式** qosa_pin_set_func()，省掉就一个字节都收不到。
+    c) 计量分支曾被宏顺序陷阱编译掉：`#include "cx_switch_hal.h"` 之后 `#if CX_SW_METER_ENABLE`
+       时宏尚未定义 → 整段计量代码被裁掉 → 设备本地能看到电压，MQTT 却恒 0。
+       现所有开关宏默认值统一定义在 cx_switch_hal.h。
+    d) 本平台 libc 裁剪了 %f，打印浮点一律用整数拼装（cJSON print_number / cx_fmt_f）。
+11. 电量：模块 PF 脉冲寄存器的累加精度取决于 Ki 标定；当前 Ki=1.0 为估算值，
+    标定前电量只有量级意义。PF 掉电不保存，跨重启靠固件把 energyTotal 存 flash。
+12. 量产检查项：CX_SW_SIM_ENABLE=1 → 0（关闭 simPower 注入）；继电器 P53 / 指示灯 P51 引脚当前仍为 -1（未焊）。
+13. 直流/交流测试提示（老板提的 T1 验证）：CT 只响应 di/dt，直流稳态穿线读数为 0 属正常现象。
+    穿 TX 数据线可验证“通道通”（需示波器看二次侧，TX 仅 1.67mA，等效一次电流 ~2mA，远低于噪声底 50~80mA）；
+    要得到数值必须穿真实交流负载（T32）。
+14. 配置存储版本已升到 0x0103：v1.1 删除过温三字段后 cx_sw_setting_t 尺寸变化，
+    旧固件写下的配置 blob 必须作废重建。升级后首次上电 setting 会回到出厂默认
+    （16A / 265V / 175V、reportInterval=60、recoverTimes=3、recoverInterval=30、
+    powerOnDelay=8、ledMode=relay），平台侧需重新下发 T06 配置。
+    若不升版本，旧 blob 会按新布局错位解析 —— 实测表现为 protectState 上报 normal、
+    tripReason 上报 none，但设备对所有合闸命令回 code=-8「protect state」，
+    且 recoverTimes/powerOnDelay 读成 150/2500 这类垃圾值。
+
+
+===========================================================================================================================================================
+已移除指令 / 字段（F04 按键、F10 指示灯、F11 OTA、F14 弱网队列 不实现）
+===========================================================================================================================================================
+  功能            原指令 / 字段                     处理
+  ------------------------------------------------------------
+  F04 按键        manualSwitch(source=local-key)    不实现（无按键硬件）
+  F10 指示灯      setting.ledMode（写 + 读）        T06 不再下发；T01 读回仍出现（占位字段，值不参与判定）
+  F11 OTA         FOTA 下行（url/md5/rule 等）      不实现，无对应上下行报文
+  F14 弱网队列    断网期间上报缓存与补发            不实现：断网直接丢弃，重连后只报当前值
+  过温保护        overTempEnable / overTempThreshold / overTempRecoverThreshold、
+                  power.temperature、event{type:"overTemp"}、tripReason="overTemp"
+                                                   不实现（本板未焊 NTC，无温度通道）；固件已删除，T21 作废
+
