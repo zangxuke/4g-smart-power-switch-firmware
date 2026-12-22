@@ -6,7 +6,7 @@
 
 ---
 
-![4G 智能电源开关产品形态](docs/images/product.png)
+![4G 智能电源开关产品形态](docs/images/product-photo.png)
 
 <p align="center"><i>产品形态：220V 单相 4G 远程控制电源开关（插座式）</i></p>
 
